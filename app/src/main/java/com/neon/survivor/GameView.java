@@ -2,11 +2,13 @@ package com.neon.survivor;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RadialGradient;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
@@ -27,15 +29,20 @@ public class GameView extends View implements Choreographer.FrameCallback {
     // ---------- costanti ----------
     private static final int MENU = 0, PLAY = 1, LEVELUP = 2, PAUSED = 3, OVER = 4;
     private static final float TAU = 6.2831853f;
+    private static final float ARENA = 650f; // mezza larghezza della mappa (dp)
     private static final int CYAN = 0xFF22D3EE;
     private static final int PINK = 0xFFFF4D6D;
+    private static final int GOLD = 0xFFFFD60A;
+    private static final int OUTLINE = 0xFF05070F;
 
     private static final int[] UP_COL = {
             0xFFFF6B6B, 0xFFFFD60A, 0xFF4CC9F0, 0xFF3DFFB5, 0xFFFF4D9D,
-            0xFFB05CFF, 0xFFF8961E, 0xFFB8F2E6, 0xFF80ED99};
+            0xFFB05CFF, 0xFFF8961E, 0xFFB8F2E6, 0xFF80ED99, 0xFFFFFFFF};
     private static final String[] UP_NAME = {
             "Potenza", "Cadenza", "Multishot", "Velocità", "Vitalità",
-            "Magnete", "Perforazione", "Lame orbitanti", "Rigenerazione"};
+            "Magnete", "Perforazione", "Lame orbitanti", "Rigenerazione", "Gittata"};
+    private static final String[] UP_CODE = {
+            "POT", "CAD", "MUL", "VEL", "VIT", "MAG", "PER", "LAM", "RIG", "GIT"};
     private static final String[] UP_DESC = {
             "+25% danni",
             "+20% cadenza di fuoco",
@@ -44,12 +51,13 @@ public class GameView extends View implements Choreographer.FrameCallback {
             "+25 vita massima e cura",
             "+40% raggio raccolta XP",
             "I colpi trapassano +1 nemico",
-            "+1 lama che ruota attorno a te",
-            "+0,6 vita al secondo"};
+            "+1 lama che ruota attorno",
+            "+0,6 vita al secondo",
+            "+15% distanza di tiro"};
 
     // ---------- entità ----------
     private static class Enemy {
-        float x, y, hp, r, spd, dmg, flash, bladeCd, kx, ky, ang;
+        float x, y, hp, maxHp, r, spd, dmg, flash, bladeCd, kx, ky, ang;
         int type, color, xp, pts;
         boolean dead;
     }
@@ -73,21 +81,30 @@ public class GameView extends View implements Choreographer.FrameCallback {
 
     // ---------- stato ----------
     private final float d;
+    private final float A; // mezza mappa in pixel
     private final SharedPreferences prefs;
     private final Random rnd = new Random();
-    private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint p = new Paint();
     private final Paint t = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint bgP = new Paint();
     private final Paint vigP = new Paint();
+    private final Paint bmpP = new Paint();
     private final Path path = new Path();
-    private final RectF rr = new RectF();
+    private final Rect dstR = new Rect();
     private final RectF pauseR = new RectF();
     private final RectF[] cardR = new RectF[3];
+    private final RectF[] btn = new RectF[3];
+    private final Typeface tfB = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD);
+    private final Typeface tfN = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL);
 
     private final ArrayList<Enemy> enemies = new ArrayList<>();
     private final ArrayList<Bullet> bullets = new ArrayList<>();
     private final ArrayList<Gem> gems = new ArrayList<>();
     private final ArrayList<Part> parts = new ArrayList<>();
+
+    private Bitmap lowBmp;
+    private Canvas lowC;
+    private int S = 3, lw, lh;
 
     private int W, H;
     private float safeTop, hudTop;
@@ -95,19 +112,27 @@ public class GameView extends View implements Choreographer.FrameCallback {
     private boolean running = false;
     private boolean armed = false;
     private long lastNanos = 0;
-    private float uiT = 0, overT = 0, levelT = 0, ambT = 0;
+    private float uiT = 0, overT = 0, levelT = 0, ambT = 0, saveMsgT = 0;
 
     // giocatore
     private float px, py, hp, maxHp, regen, iframes, aimAng, hurtFlash, shake;
-    private float dmg, fireRate, speedMul, magnetR, fireT, orbitAng;
+    private float dmg, fireRate, speedMul, magnetR, range, fireT, orbitAng;
     private int proj, pierce, orbit;
     private int level, pendingLvl;
     private float xp, xpNeed;
     private float time, spawnT, nextBoss, bannerT;
+    private String bannerTxt = "";
+    private int bannerCol = GOLD;
+    private int lastEnemyLvl = 1;
     private int kills, score, best;
     private boolean newBest;
-    private final int[] upLv = new int[9];
+    private final int[] upLv = new int[UP_NAME.length];
     private final int[] choice = new int[3];
+
+    // salvataggio
+    private boolean hasSave;
+    private float saveTime;
+    private int saveLevel, saveScore;
 
     // joystick
     private boolean joyActive;
@@ -117,9 +142,16 @@ public class GameView extends View implements Choreographer.FrameCallback {
     public GameView(Context ctx) {
         super(ctx);
         d = ctx.getResources().getDisplayMetrics().density;
+        A = ARENA * d;
         prefs = ctx.getSharedPreferences("neon_survivor", Context.MODE_PRIVATE);
         best = prefs.getInt("best", 0);
-        for (int i = 0; i < 3; i++) cardR[i] = new RectF();
+        bmpP.setFilterBitmap(false);
+        bmpP.setAntiAlias(false);
+        for (int i = 0; i < 3; i++) {
+            cardR[i] = new RectF();
+            btn[i] = new RectF();
+        }
+        refreshSave();
         resetGame();
     }
 
@@ -172,6 +204,12 @@ public class GameView extends View implements Choreographer.FrameCallback {
     protected void onSizeChanged(int w, int h, int ow, int oh) {
         W = w;
         H = h;
+        S = Math.max(2, Math.round(d * 1.3f));
+        lw = (w + S - 1) / S;
+        lh = (h + S - 1) / S;
+        if (lowBmp != null) lowBmp.recycle();
+        lowBmp = Bitmap.createBitmap(lw, lh, Bitmap.Config.ARGB_8888);
+        lowC = new Canvas(lowBmp);
         bgP.setShader(new LinearGradient(0, 0, 0, h, 0xFF090D1C, 0xFF171D40, Shader.TileMode.CLAMP));
         vigP.setShader(new RadialGradient(w / 2f, h / 2f, (float) Math.hypot(w, h) / 2f,
                 new int[]{0x00000000, 0x00000000, 0xB8000000},
@@ -203,6 +241,28 @@ public class GameView extends View implements Choreographer.FrameCallback {
             float top = sy + i * (ch + gap);
             cardR[i].set(20f * d, top, 20f * d + cw, top + ch);
         }
+        layoutButtons();
+    }
+
+    private void layoutButtons() {
+        float bw = Math.min(280f * d, W - 40f * d), bh = 50f * d;
+        float cx = W / 2f;
+        if (state == MENU) {
+            float y0 = H * 0.50f;
+            btn[0].set(cx - bw / 2, y0, cx + bw / 2, y0 + bh);
+            btn[1].set(cx - bw / 2, y0 + 66f * d, cx + bw / 2, y0 + 66f * d + bh);
+        } else if (state == OVER) {
+            float y0 = H * 0.70f;
+            btn[0].set(cx - bw / 2, y0, cx + bw / 2, y0 + bh);
+            btn[1].set(cx - bw / 2, y0 + 66f * d, cx + bw / 2, y0 + 66f * d + bh);
+        } else if (state == PAUSED) {
+            float gap = 10f * d, bh2 = 46f * d;
+            float bottom = H - 26f * d;
+            for (int i = 2; i >= 0; i--) {
+                btn[i].set(cx - bw / 2, bottom - bh2, cx + bw / 2, bottom);
+                bottom -= bh2 + gap;
+            }
+        }
     }
 
     private void setState(int s) {
@@ -210,11 +270,13 @@ public class GameView extends View implements Choreographer.FrameCallback {
         armed = false;
         if (s != PLAY) stopJoy();
         if (s == LEVELUP) levelT = 0;
-        if (s == LEVELUP || s == PAUSED) hurtFlash = 0;
         if (s == OVER) overT = 0;
+        if (s == LEVELUP || s == PAUSED) hurtFlash = 0;
+        if (s == MENU) refreshSave();
+        layoutButtons();
     }
 
-    // ---------- reset ----------
+    // ---------- reset / salvataggio ----------
     private void resetGame() {
         enemies.clear();
         bullets.clear();
@@ -233,6 +295,7 @@ public class GameView extends View implements Choreographer.FrameCallback {
         fireRate = 2.0f;
         speedMul = 1f;
         magnetR = 80f * d;
+        range = 300f * d;
         fireT = 0;
         orbitAng = 0;
         proj = 1;
@@ -246,6 +309,7 @@ public class GameView extends View implements Choreographer.FrameCallback {
         spawnT = 0.6f;
         nextBoss = 70f;
         bannerT = 0;
+        lastEnemyLvl = 1;
         kills = 0;
         score = 0;
         newBest = false;
@@ -256,6 +320,73 @@ public class GameView extends View implements Choreographer.FrameCallback {
 
     private void startGame() {
         resetGame();
+        updateInsets();
+        setState(PLAY);
+    }
+
+    private void saveGame() {
+        float[] v = {px, py, hp, maxHp, regen, dmg, fireRate, speedMul, magnetR, range,
+                proj, pierce, orbit, level, xp, xpNeed, time, nextBoss, kills, score};
+        StringBuilder sb = new StringBuilder("1");
+        for (float f : v) sb.append(',').append(String.format(Locale.US, "%.3f", f));
+        for (int i = 0; i < upLv.length; i++) sb.append(',').append(upLv[i]);
+        prefs.edit().putString("save", sb.toString()).apply();
+        saveMsgT = 2.2f;
+        refreshSave();
+    }
+
+    private float[] readSave() {
+        String s = prefs.getString("save", null);
+        if (s == null) return null;
+        try {
+            String[] a = s.split(",");
+            if (a.length != 1 + 20 + UP_NAME.length || !a[0].equals("1")) return null;
+            float[] v = new float[a.length - 1];
+            for (int i = 0; i < v.length; i++) v[i] = Float.parseFloat(a[i + 1]);
+            return v;
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    private void refreshSave() {
+        float[] v = readSave();
+        hasSave = v != null;
+        if (v != null) {
+            saveTime = v[16];
+            saveLevel = (int) v[13];
+            saveScore = (int) v[19];
+        }
+    }
+
+    private void loadGame() {
+        float[] v = readSave();
+        if (v == null) return;
+        resetGame();
+        px = Math.max(-A + 20f * d, Math.min(A - 20f * d, v[0]));
+        py = Math.max(-A + 20f * d, Math.min(A - 20f * d, v[1]));
+        maxHp = Math.max(1f, v[3]);
+        hp = Math.max(1f, Math.min(maxHp, v[2]));
+        regen = v[4];
+        dmg = v[5];
+        fireRate = v[6];
+        speedMul = v[7];
+        magnetR = v[8];
+        range = v[9];
+        proj = (int) v[10];
+        pierce = (int) v[11];
+        orbit = (int) v[12];
+        level = Math.max(1, (int) v[13]);
+        xp = v[14];
+        xpNeed = Math.max(1f, v[15]);
+        time = v[16];
+        nextBoss = v[17];
+        kills = (int) v[18];
+        score = (int) v[19];
+        for (int i = 0; i < upLv.length; i++) upLv[i] = (int) v[20 + i];
+        iframes = 2.5f;
+        spawnT = 2f;
+        lastEnemyLvl = enemyLevel();
         updateInsets();
         setState(PLAY);
     }
@@ -277,6 +408,23 @@ public class GameView extends View implements Choreographer.FrameCallback {
         if (a < 0) a = 0;
         if (a > 255) a = 255;
         return (a << 24) | (color & 0x00FFFFFF);
+    }
+
+    private static String clock(float tm) {
+        int s = (int) tm;
+        return String.format(Locale.US, "%02d:%02d", s / 60, s % 60);
+    }
+
+    private static String fmt(float v, int dec) {
+        return String.format(Locale.US, "%." + dec + "f", v);
+    }
+
+    private int enemyLevel() {
+        return 1 + (int) (time / 30f);
+    }
+
+    private float hpMul() {
+        return 1f + (enemyLevel() - 1) * 0.45f;
     }
 
     private void haptic() {
@@ -319,10 +467,11 @@ public class GameView extends View implements Choreographer.FrameCallback {
     // ---------- logica ----------
     private void onFrame(float dt) {
         uiT += dt;
+        if (saveMsgT > 0) saveMsgT -= dt;
         switch (state) {
             case MENU:
-                px += 26f * d * dt;
-                py += 14f * d * dt;
+                px = sin(uiT * 0.15f) * 300f * d;
+                py = cos(uiT * 0.11f) * 300f * d;
                 ambT -= dt;
                 if (ambT <= 0) {
                     ambT = 0.07f;
@@ -363,20 +512,33 @@ public class GameView extends View implements Choreographer.FrameCallback {
         time += dt;
         float pr = 14f * d;
 
-        // movimento giocatore
+        // livello dei nemici
+        int el = enemyLevel();
+        if (el > lastEnemyLvl) {
+            lastEnemyLvl = el;
+            if (bannerT <= 0) {
+                bannerTxt = "NEMICI LIVELLO " + el + "!";
+                bannerCol = PINK;
+                bannerT = 2.2f;
+            }
+        }
+
+        // movimento giocatore (limitato alla mappa)
         float sp = 165f * d * speedMul;
         px += jx * sp * dt;
         py += jy * sp * dt;
+        px = Math.max(-A + pr, Math.min(A - pr, px));
+        py = Math.max(-A + pr, Math.min(A - pr, py));
         iframes = Math.max(0f, iframes - dt);
         if (regen > 0) hp = Math.min(maxHp, hp + regen * dt);
         shake = Math.max(0f, shake - 60f * d * dt);
         if (hurtFlash > 0) hurtFlash -= dt;
         bannerT -= dt;
 
-        // sparo automatico
+        // sparo automatico: solo se un nemico è nel raggio di tiro
         fireT -= dt;
         if (fireT <= 0) {
-            Enemy tg = nearest(560f * d);
+            Enemy tg = nearest(range);
             if (tg != null) {
                 shoot(tg);
                 fireT = 1f / fireRate;
@@ -398,6 +560,8 @@ public class GameView extends View implements Choreographer.FrameCallback {
             float mv = dist > pr + e.r * 0.7f ? e.spd : 0f;
             e.x += (dx / dist * mv + e.kx) * dt;
             e.y += (dy / dist * mv + e.ky) * dt;
+            e.x = Math.max(-A + e.r, Math.min(A - e.r, e.x));
+            e.y = Math.max(-A + e.r, Math.min(A - e.r, e.y));
             float damp = 1f - Math.min(1f, 9f * dt);
             e.kx *= damp;
             e.ky *= damp;
@@ -515,6 +679,8 @@ public class GameView extends View implements Choreographer.FrameCallback {
         if (time >= nextBoss) {
             spawnEnemy(true);
             nextBoss += 80f;
+            bannerTxt = "ATTENTO: ARRIVA UN BOSS!";
+            bannerCol = GOLD;
             bannerT = 2.6f;
         }
 
@@ -538,15 +704,15 @@ public class GameView extends View implements Choreographer.FrameCallback {
         }
         if (pendingLvl > 0) {
             hp = Math.min(maxHp, hp + maxHp * 0.1f);
-            burst(px, py, 0xFFFFD60A, 30, 260f * d, 3f * d);
+            burst(px, py, GOLD, 30, 260f * d, 3f * d);
             rollChoices();
             setState(LEVELUP);
         }
     }
 
-    private Enemy nearest(float range) {
+    private Enemy nearest(float rng) {
         Enemy best2 = null;
-        float bd = range * range;
+        float bd = rng * rng;
         for (int i = 0; i < enemies.size(); i++) {
             Enemy e = enemies.get(i);
             if (e.dead) continue;
@@ -564,14 +730,15 @@ public class GameView extends View implements Choreographer.FrameCallback {
         float a = (float) Math.atan2(tg.y - py, tg.x - px);
         aimAng = a;
         float spread = 0.16f;
+        float speed = 470f * d;
         for (int i = 0; i < proj; i++) {
             float ang = a + (i - (proj - 1) / 2f) * spread;
             Bullet b = new Bullet();
             b.x = px + cos(ang) * 16f * d;
             b.y = py + sin(ang) * 16f * d;
-            b.vx = cos(ang) * 470f * d;
-            b.vy = sin(ang) * 470f * d;
-            b.life = 1.25f;
+            b.vx = cos(ang) * speed;
+            b.vy = sin(ang) * speed;
+            b.life = (range + 24f * d) / speed;
             b.dmg = dmg;
             b.pierce = pierce;
             bullets.add(b);
@@ -633,22 +800,34 @@ public class GameView extends View implements Choreographer.FrameCallback {
 
     private void spawnEnemy(boolean boss) {
         Enemy e = new Enemy();
-        float a = rnd.nextFloat() * TAU;
         float dist = (float) Math.hypot(W, H) * 0.5f + 50f * d;
-        e.x = px + cos(a) * dist;
-        e.y = py + sin(a) * dist;
+        float lim = A - 14f * d;
+        float sx = 0, sy = 0;
+        boolean ok = false;
+        for (int tries = 0; tries < 12 && !ok; tries++) {
+            float a = rnd.nextFloat() * TAU;
+            sx = px + cos(a) * dist;
+            sy = py + sin(a) * dist;
+            ok = Math.abs(sx) < lim && Math.abs(sy) < lim;
+        }
+        if (!ok) {
+            sx = Math.max(-lim, Math.min(lim, sx));
+            sy = Math.max(-lim, Math.min(lim, sy));
+        }
+        e.x = sx;
+        e.y = sy;
+        int el = enemyLevel();
         if (boss) {
-            float hm = 1f + time / 90f;
             e.type = 3;
             e.r = 38f * d;
             e.spd = 46f * d;
-            e.hp = 700f * hm;
+            e.hp = 700f * (1f + (el - 1) * 0.3f);
             e.dmg = 22f;
             e.xp = 0;
             e.pts = 500;
-            e.color = 0xFFFFD60A;
+            e.color = GOLD;
         } else {
-            float hm = 1f + time / 55f;
+            float hm = hpMul();
             float roll = rnd.nextFloat();
             if (time > 45f && roll < 0.14f) {
                 e.type = 2;
@@ -679,6 +858,7 @@ public class GameView extends View implements Choreographer.FrameCallback {
                 e.color = PINK;
             }
         }
+        e.maxHp = e.hp;
         enemies.add(e);
     }
 
@@ -701,6 +881,7 @@ public class GameView extends View implements Choreographer.FrameCallback {
             if (i == 2 && proj >= 6) continue;
             if (i == 6 && pierce >= 5) continue;
             if (i == 7 && orbit >= 6) continue;
+            if (i == 9 && upLv[9] >= 6) continue;
             avail.add(i);
         }
         Collections.shuffle(avail, rnd);
@@ -736,8 +917,11 @@ public class GameView extends View implements Choreographer.FrameCallback {
             case 7:
                 orbit++;
                 break;
-            default:
+            case 8:
                 regen += 0.6f;
+                break;
+            default:
+                range *= 1.15f;
                 break;
         }
         pendingLvl--;
@@ -799,13 +983,38 @@ public class GameView extends View implements Choreographer.FrameCallback {
         }
         switch (state) {
             case MENU:
-                if (act == MotionEvent.ACTION_UP && armed) startGame();
+                if (act == MotionEvent.ACTION_UP && armed) {
+                    float x = e.getX(idx), y = e.getY(idx);
+                    if (btn[0].contains(x, y)) {
+                        startGame();
+                    } else if (hasSave && btn[1].contains(x, y)) {
+                        loadGame();
+                    }
+                }
                 break;
             case OVER:
-                if (act == MotionEvent.ACTION_UP && armed && overT > 0.9f) startGame();
+                if (act == MotionEvent.ACTION_UP && armed && overT > 0.9f) {
+                    float x = e.getX(idx), y = e.getY(idx);
+                    if (btn[0].contains(x, y)) {
+                        startGame();
+                    } else if (btn[1].contains(x, y)) {
+                        resetGame();
+                        setState(MENU);
+                    }
+                }
                 break;
             case PAUSED:
-                if (act == MotionEvent.ACTION_UP && armed) setState(PLAY);
+                if (act == MotionEvent.ACTION_UP && armed) {
+                    float x = e.getX(idx), y = e.getY(idx);
+                    if (btn[0].contains(x, y)) {
+                        setState(PLAY);
+                    } else if (btn[1].contains(x, y)) {
+                        saveGame();
+                    } else if (btn[2].contains(x, y)) {
+                        resetGame();
+                        setState(MENU);
+                    }
+                }
                 break;
             case LEVELUP:
                 if (act == MotionEvent.ACTION_UP && armed && levelT > 0.35f) {
@@ -872,9 +1081,14 @@ public class GameView extends View implements Choreographer.FrameCallback {
         c.drawCircle(x, y, r, p);
     }
 
+    private void box(Canvas c, float l, float tp, float r, float b, int col) {
+        p.setStyle(Paint.Style.FILL);
+        p.setColor(col);
+        c.drawRect(l, tp, r, b, p);
+    }
+
     private void glow(Canvas c, float x, float y, float r, int col) {
-        fillC(c, x, y, r * 2.3f, alpha(col, 26));
-        fillC(c, x, y, r * 1.55f, alpha(col, 46));
+        fillC(c, x, y, r * 1.8f, alpha(col, 38));
     }
 
     private void poly(Canvas c, float x, float y, float r, int n, float rot) {
@@ -886,6 +1100,7 @@ public class GameView extends View implements Choreographer.FrameCallback {
             else path.lineTo(qx, qy);
         }
         path.close();
+        p.setStyle(Paint.Style.FILL);
         c.drawPath(path, p);
     }
 
@@ -895,45 +1110,80 @@ public class GameView extends View implements Choreographer.FrameCallback {
         t.setTextSize(size);
         t.setColor(col);
         t.setTextAlign(al);
-        t.setTypeface(bold ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        t.setTypeface(bold ? tfB : tfN);
         c.drawText(s, x, y, t);
     }
 
-    private void round(Canvas c, float l, float tp, float r, float b, float rad, int col) {
-        rr.set(l, tp, r, b);
+    private void bar(Canvas c, float l, float tp, float r, float b, float frac, int col) {
+        box(c, l - 2f * d, tp - 2f * d, r + 2f * d, b + 2f * d, OUTLINE);
+        box(c, l, tp, r, b, 0xFF1A2040);
+        if (frac > 0f) {
+            float fr = Math.min(1f, frac);
+            box(c, l, tp, l + (r - l) * fr, b, col);
+            box(c, l, tp, l + (r - l) * fr, tp + (b - tp) * 0.35f, alpha(0xFFFFFFFF, 80));
+        }
+    }
+
+    private void panel(Canvas c, RectF r, int border) {
+        box(c, r.left + 4f * d, r.top + 4f * d, r.right + 4f * d, r.bottom + 4f * d, OUTLINE);
+        box(c, r.left, r.top, r.right, r.bottom, 0xFF161D3F);
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(2.5f * d);
+        p.setColor(border);
+        c.drawRect(r.left + 1.25f * d, r.top + 1.25f * d, r.right - 1.25f * d, r.bottom - 1.25f * d, p);
         p.setStyle(Paint.Style.FILL);
-        p.setColor(col);
-        c.drawRoundRect(rr, rad, rad, p);
+    }
+
+    private void button(Canvas c, RectF r, String label, int col, boolean on) {
+        int fg = on ? col : 0xFF555B78;
+        panel(c, r, fg);
+        text(c, label, r.centerX(), r.centerY() + 6f * d, 17f * d,
+                on ? 0xFFFFFFFF : fg, Paint.Align.CENTER, true);
+    }
+
+    private void dim(Canvas c, int col) {
+        box(c, 0, 0, W, H, col);
     }
 
     // ---------- disegno ----------
     @Override
     protected void onDraw(Canvas c) {
-        if (W == 0 || H == 0) return;
-        c.drawRect(0, 0, W, H, bgP);
+        if (W == 0 || H == 0 || lowC == null) return;
 
-        float camX = px - W / 2f, camY = py - H / 2f;
+        // mondo disegnato in bassa risoluzione, poi ingrandito senza filtro = pixel art
+        Canvas wc = lowC;
+        wc.save();
+        wc.scale(1f / S, 1f / S);
+        wc.drawRect(0, 0, W, H, bgP);
+
+        float camX = Math.round((px - W / 2f) / S) * S;
+        float camY = Math.round((py - H / 2f) / S) * S;
         float ox = 0, oy = 0;
         if (shake > 0) {
-            ox = (rnd.nextFloat() - 0.5f) * 2f * shake;
-            oy = (rnd.nextFloat() - 0.5f) * 2f * shake;
+            ox = Math.round(((rnd.nextFloat() - 0.5f) * 2f * shake) / S) * S;
+            oy = Math.round(((rnd.nextFloat() - 0.5f) * 2f * shake) / S) * S;
         }
-        c.save();
-        c.translate(-camX + ox, -camY + oy);
-        drawGrid(c, camX, camY);
-        drawGems(c, camX, camY);
-        drawEnemies(c, camX, camY);
-        drawBullets(c);
-        if (state != MENU && state != OVER) drawBlades(c);
-        if (state != OVER) drawPlayer(c);
-        drawParticles(c);
-        c.restore();
+        wc.save();
+        wc.translate(-camX + ox, -camY + oy);
+        drawGrid(wc, camX, camY);
+        drawArena(wc);
+        drawGems(wc, camX, camY);
+        drawEnemies(wc, camX, camY);
+        drawBullets(wc);
+        if (state != MENU && state != OVER) drawBlades(wc);
+        if (state != OVER) drawPlayer(wc);
+        drawParticles(wc);
+        wc.restore();
 
-        c.drawRect(0, 0, W, H, vigP);
+        wc.drawRect(0, 0, W, H, vigP);
+        if (state == PLAY) drawJoystick(wc);
+        wc.restore();
+
+        dstR.set(0, 0, lw * S, lh * S);
+        c.drawBitmap(lowBmp, null, dstR, bmpP);
+
         if (hurtFlash > 0) {
-            p.setStyle(Paint.Style.FILL);
-            p.setColor(alpha(0xFFFF0033, (int) (80f * hurtFlash / 0.25f)));
-            c.drawRect(0, 0, W, H, p);
+            dim(c, alpha(0xFFFF0033, (int) (80f * hurtFlash / 0.25f)));
         }
 
         switch (state) {
@@ -942,14 +1192,12 @@ public class GameView extends View implements Choreographer.FrameCallback {
                 break;
             case PLAY:
                 drawHud(c);
-                drawJoystick(c);
                 break;
             case LEVELUP:
                 drawHud(c);
                 drawLevelUp(c);
                 break;
             case PAUSED:
-                drawHud(c);
                 drawPaused(c);
                 break;
             case OVER:
@@ -963,8 +1211,8 @@ public class GameView extends View implements Choreographer.FrameCallback {
     private void drawGrid(Canvas c, float camX, float camY) {
         float g = 64f * d;
         p.setStyle(Paint.Style.STROKE);
-        p.setStrokeWidth(Math.max(1f, d));
-        p.setColor(0x246B7CFF);
+        p.setStrokeWidth(S);
+        p.setColor(0x286B7CFF);
         float x0 = (float) Math.floor(camX / g) * g;
         for (float x = x0; x < camX + W + g; x += g) {
             c.drawLine(x, camY - g, x, camY + H + g, p);
@@ -976,6 +1224,24 @@ public class GameView extends View implements Choreographer.FrameCallback {
         p.setStyle(Paint.Style.FILL);
     }
 
+    private void drawArena(Canvas c) {
+        float B = 3000f * d;
+        p.setStyle(Paint.Style.FILL);
+        p.setColor(0xEE04060F);
+        c.drawRect(-A - B, -A - B, A + B, -A, p);
+        c.drawRect(-A - B, A, A + B, A + B, p);
+        c.drawRect(-A - B, -A, -A, A, p);
+        c.drawRect(A, -A, A + B, A, p);
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(S * 8f);
+        p.setColor(alpha(PINK, 40));
+        c.drawRect(-A + S * 4f, -A + S * 4f, A - S * 4f, A - S * 4f, p);
+        p.setStrokeWidth(S * 2f);
+        p.setColor(PINK);
+        c.drawRect(-A, -A, A, A, p);
+        p.setStyle(Paint.Style.FILL);
+    }
+
     private void drawGems(Canvas c, float camX, float camY) {
         for (int i = 0; i < gems.size(); i++) {
             Gem g = gems.get(i);
@@ -983,16 +1249,16 @@ public class GameView extends View implements Choreographer.FrameCallback {
                     || g.y < camY - 30 * d || g.y > camY + H + 30 * d) continue;
             float bob = sin(uiT * 4f + g.x * 0.05f) * 1.5f * d;
             if (g.kind == 0) {
-                glow(c, g.x, g.y + bob, 4f * d, 0xFF3DFFB5);
-                p.setStyle(Paint.Style.FILL);
+                p.setColor(OUTLINE);
+                poly(c, g.x, g.y + bob, 8f * d, 4, 0.7854f);
                 p.setColor(0xFF3DFFB5);
                 poly(c, g.x, g.y + bob, 5.5f * d, 4, 0.7854f);
             } else {
-                glow(c, g.x, g.y + bob, 6f * d, 0xFFFF4D9D);
+                fillC(c, g.x, g.y + bob, 9f * d, OUTLINE);
                 fillC(c, g.x, g.y + bob, 7f * d, 0xFFFF4D9D);
                 p.setColor(0xFFFFFFFF);
-                c.drawRect(g.x - 4f * d, g.y + bob - 1.2f * d, g.x + 4f * d, g.y + bob + 1.2f * d, p);
-                c.drawRect(g.x - 1.2f * d, g.y + bob - 4f * d, g.x + 1.2f * d, g.y + bob + 4f * d, p);
+                c.drawRect(g.x - 4f * d, g.y + bob - 1.4f * d, g.x + 4f * d, g.y + bob + 1.4f * d, p);
+                c.drawRect(g.x - 1.4f * d, g.y + bob - 4f * d, g.x + 1.4f * d, g.y + bob + 4f * d, p);
             }
         }
     }
@@ -1006,62 +1272,69 @@ public class GameView extends View implements Choreographer.FrameCallback {
                 continue;
             int col = e.flash > 0 ? 0xFFFFFFFF : e.color;
             glow(c, e.x, e.y, e.r, e.color);
-            p.setStyle(Paint.Style.FILL);
-            p.setColor(col);
             switch (e.type) {
                 case 0:
-                    c.drawCircle(e.x, e.y, e.r, p);
-                    fillC(c, e.x, e.y, e.r * 0.55f, 0x96200610);
+                    fillC(c, e.x, e.y, e.r + 1.6f * d, OUTLINE);
+                    fillC(c, e.x, e.y, e.r, col);
+                    fillC(c, e.x, e.y, e.r * 0.55f, 0xB4200610);
                     fillC(c, e.x + cos(e.ang + 0.6f) * e.r * 0.5f,
-                            e.y + sin(e.ang + 0.6f) * e.r * 0.5f, e.r * 0.2f, 0xFFFFFFFF);
+                            e.y + sin(e.ang + 0.6f) * e.r * 0.5f, e.r * 0.22f, 0xFFFFFFFF);
                     fillC(c, e.x + cos(e.ang - 0.6f) * e.r * 0.5f,
-                            e.y + sin(e.ang - 0.6f) * e.r * 0.5f, e.r * 0.2f, 0xFFFFFFFF);
+                            e.y + sin(e.ang - 0.6f) * e.r * 0.5f, e.r * 0.22f, 0xFFFFFFFF);
                     break;
                 case 1:
-                    path.reset();
-                    path.moveTo(e.x + cos(e.ang) * e.r * 1.5f, e.y + sin(e.ang) * e.r * 1.5f);
-                    path.lineTo(e.x + cos(e.ang + 2.5f) * e.r, e.y + sin(e.ang + 2.5f) * e.r);
-                    path.lineTo(e.x + cos(e.ang - 2.5f) * e.r, e.y + sin(e.ang - 2.5f) * e.r);
-                    path.close();
-                    c.drawPath(path, p);
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(OUTLINE);
+                    triangle(c, e, e.r * 1.5f + 2f * d, e.r + 2f * d);
+                    p.setColor(col);
+                    triangle(c, e, e.r * 1.5f, e.r);
                     fillC(c, e.x, e.y, e.r * 0.3f, 0xAA3A1A00);
                     break;
                 case 2:
+                    p.setColor(OUTLINE);
+                    poly(c, e.x, e.y, e.r + 2f * d, 6, uiT * 0.6f);
+                    p.setColor(col);
                     poly(c, e.x, e.y, e.r, 6, uiT * 0.6f);
-                    p.setColor(0x96120430);
+                    p.setColor(0xB4120430);
                     poly(c, e.x, e.y, e.r * 0.6f, 6, uiT * 0.6f);
                     fillC(c, e.x, e.y, e.r * 0.22f, 0xFFFFFFFF);
                     break;
                 default:
+                    p.setColor(OUTLINE);
+                    poly(c, e.x, e.y, e.r + 2.5f * d, 8, uiT * 0.5f);
+                    p.setColor(col);
                     poly(c, e.x, e.y, e.r, 8, uiT * 0.5f);
-                    p.setColor(0x96401800);
+                    p.setColor(0xB4401800);
                     poly(c, e.x, e.y, e.r * 0.7f, 8, -uiT * 0.5f);
                     fillC(c, e.x + cos(e.ang + 0.5f) * e.r * 0.3f,
                             e.y + sin(e.ang + 0.5f) * e.r * 0.3f, e.r * 0.13f, 0xFFFFFFFF);
                     fillC(c, e.x + cos(e.ang - 0.5f) * e.r * 0.3f,
                             e.y + sin(e.ang - 0.5f) * e.r * 0.3f, e.r * 0.13f, 0xFFFFFFFF);
                     float bw = 90f * d;
-                    float frac = Math.max(0f, Math.min(1f, e.hp / (700f * (1f + time / 90f))));
-                    round(c, e.x - bw / 2, e.y - e.r - 16f * d, e.x + bw / 2,
-                            e.y - e.r - 8f * d, 4f * d, 0x88000000);
-                    round(c, e.x - bw / 2, e.y - e.r - 16f * d, e.x - bw / 2 + bw * frac,
-                            e.y - e.r - 8f * d, 4f * d, 0xFFFFD60A);
+                    float frac = Math.max(0f, Math.min(1f, e.hp / e.maxHp));
+                    bar(c, e.x - bw / 2, e.y - e.r - 18f * d, e.x + bw / 2,
+                            e.y - e.r - 10f * d, frac, GOLD);
                     break;
             }
         }
     }
 
+    private void triangle(Canvas c, Enemy e, float tip, float side) {
+        path.reset();
+        path.moveTo(e.x + cos(e.ang) * tip, e.y + sin(e.ang) * tip);
+        path.lineTo(e.x + cos(e.ang + 2.5f) * side, e.y + sin(e.ang + 2.5f) * side);
+        path.lineTo(e.x + cos(e.ang - 2.5f) * side, e.y + sin(e.ang - 2.5f) * side);
+        path.close();
+        c.drawPath(path, p);
+    }
+
     private void drawBullets(Canvas c) {
         for (int i = 0; i < bullets.size(); i++) {
             Bullet b = bullets.get(i);
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(3f * d);
-            p.setColor(0x88FFE066);
-            c.drawLine(b.x, b.y, b.x - b.vx * 0.035f, b.y - b.vy * 0.035f, p);
-            p.setStyle(Paint.Style.FILL);
-            fillC(c, b.x, b.y, 8f * d, 0x30FFE066);
-            fillC(c, b.x, b.y, 4.5f * d, 0xFFFFE066);
-            fillC(c, b.x, b.y, 2.2f * d, 0xFFFFFFFF);
+            float h = 4.5f * d;
+            box(c, b.x - h - 2f * d, b.y - h - 2f * d, b.x + h + 2f * d, b.y + h + 2f * d, OUTLINE);
+            box(c, b.x - h, b.y - h, b.x + h, b.y + h, 0xFFFFE066);
+            box(c, b.x - h * 0.45f, b.y - h * 0.45f, b.x + h * 0.45f, b.y + h * 0.45f, 0xFFFFFFFF);
         }
     }
 
@@ -1069,14 +1342,16 @@ public class GameView extends View implements Choreographer.FrameCallback {
         if (orbit <= 0) return;
         float orR = 78f * d;
         p.setStyle(Paint.Style.STROKE);
-        p.setStrokeWidth(Math.max(1f, d));
-        p.setColor(0x26B8F2E6);
+        p.setStrokeWidth(S);
+        p.setColor(0x30B8F2E6);
         c.drawCircle(px, py, orR, p);
         p.setStyle(Paint.Style.FILL);
         for (int k = 0; k < orbit; k++) {
             float a = orbitAng + k * TAU / orbit;
             float bx = px + cos(a) * orR, by = py + sin(a) * orR;
             glow(c, bx, by, 8f * d, 0xFFB8F2E6);
+            p.setColor(OUTLINE);
+            poly(c, bx, by, 14f * d, 4, a * 2f);
             p.setColor(0xFFB8F2E6);
             poly(c, bx, by, 11f * d, 4, a * 2f);
             fillC(c, bx, by, 3f * d, 0xFFFFFFFF);
@@ -1085,23 +1360,28 @@ public class GameView extends View implements Choreographer.FrameCallback {
 
     private void drawPlayer(Canvas c) {
         boolean blink = iframes > 0 && (((int) (iframes * 18f)) & 1) == 0;
+        // anello di gittata
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(S);
+        p.setColor(0x22FFFFFF);
+        c.drawCircle(px, py, range, p);
+        p.setStyle(Paint.Style.FILL);
         if (!blink) glow(c, px, py, 14f * d, CYAN);
-        int a = blink ? 100 : 255;
+        int a = blink ? 110 : 255;
+        fillC(c, px, py, 16f * d, alpha(OUTLINE, a));
         fillC(c, px, py, 14f * d, alpha(CYAN, a));
         fillC(c, px, py, 8f * d, alpha(0xFFFFFFFF, a));
-        p.setStyle(Paint.Style.STROKE);
-        p.setStrokeWidth(2f * d);
-        p.setColor(alpha(0xFFFFFFFF, blink ? 60 : 140));
-        c.drawCircle(px, py, 14f * d, p);
-        p.setStyle(Paint.Style.FILL);
-        fillC(c, px + cos(aimAng) * 17f * d, py + sin(aimAng) * 17f * d, 4.5f * d, alpha(0xFFFFFFFF, a));
+        float nx = px + cos(aimAng) * 18f * d, ny = py + sin(aimAng) * 18f * d;
+        box(c, nx - 5.5f * d, ny - 5.5f * d, nx + 5.5f * d, ny + 5.5f * d, alpha(OUTLINE, a));
+        box(c, nx - 3.5f * d, ny - 3.5f * d, nx + 3.5f * d, ny + 3.5f * d, alpha(0xFFFFFFFF, a));
     }
 
     private void drawParticles(Canvas c) {
         for (int i = 0; i < parts.size(); i++) {
             Part q = parts.get(i);
             float f = Math.max(0f, Math.min(1f, q.life / q.max));
-            fillC(c, q.x, q.y, q.size * (0.4f + 0.6f * f), alpha(q.color, (int) (255 * f)));
+            float s = q.size * (0.4f + 0.6f * f);
+            box(c, q.x - s, q.y - s, q.x + s, q.y + s, alpha(q.color, (int) (255 * f)));
         }
     }
 
@@ -1111,8 +1391,8 @@ public class GameView extends View implements Choreographer.FrameCallback {
         p.setColor(0x18FFFFFF);
         c.drawCircle(joyBX, joyBY, 56f * d, p);
         p.setStyle(Paint.Style.STROKE);
-        p.setStrokeWidth(2f * d);
-        p.setColor(0x55FFFFFF);
+        p.setStrokeWidth(S);
+        p.setColor(0x66FFFFFF);
         c.drawCircle(joyBX, joyBY, 56f * d, p);
         p.setStyle(Paint.Style.FILL);
         float sx = joyBX + jx * 56f * d, sy = joyBY + jy * 56f * d;
@@ -1126,142 +1406,211 @@ public class GameView extends View implements Choreographer.FrameCallback {
 
         // barra vita
         float bw = W * 0.38f, bh = 16f * d;
-        round(c, m, top, m + bw, top + bh, bh / 2, 0x66000000);
         float hf = Math.max(0f, Math.min(1f, hp / maxHp));
-        if (hf > 0) {
-            round(c, m, top, m + Math.max(bh, bw * hf), top + bh, bh / 2,
-                    hf < 0.3f ? 0xFFFF3B3B : PINK);
-        }
+        bar(c, m, top, m + bw, top + bh, hf, hf < 0.3f ? 0xFFFF3B3B : PINK);
         text(c, "HP " + (int) Math.ceil(hp) + "/" + (int) maxHp, m + bw / 2, top + bh - 3.5f * d,
                 10.5f * d, 0xFFFFFFFF, Paint.Align.CENTER, true);
 
-        // tempo
-        int s = (int) time;
-        text(c, String.format(Locale.US, "%02d:%02d", s / 60, s % 60), W / 2f + 30f * d,
-                top + 16f * d, 20f * d, 0xFFFFFFFF, Paint.Align.CENTER, true);
+        // tempo e livello nemici
+        float tx = W / 2f + 30f * d;
+        text(c, clock(time), tx, top + 16f * d, 20f * d, 0xFFFFFFFF, Paint.Align.CENTER, true);
+        text(c, "NEMICI LV " + enemyLevel(), tx, top + 34f * d, 11f * d, PINK, Paint.Align.CENTER, true);
 
         // pausa
-        round(c, pauseR.left, pauseR.top, pauseR.right, pauseR.bottom, 10f * d, 0x44FFFFFF);
-        p.setColor(0xFFFFFFFF);
+        box(c, pauseR.left + 3f * d, pauseR.top + 3f * d, pauseR.right + 3f * d, pauseR.bottom + 3f * d, OUTLINE);
+        box(c, pauseR.left, pauseR.top, pauseR.right, pauseR.bottom, 0xFF161D3F);
         float cx = pauseR.centerX(), cy = pauseR.centerY();
-        c.drawRect(cx - 6f * d, cy - 8f * d, cx - 2.5f * d, cy + 8f * d, p);
-        c.drawRect(cx + 2.5f * d, cy - 8f * d, cx + 6f * d, cy + 8f * d, p);
+        box(c, cx - 6f * d, cy - 8f * d, cx - 2.5f * d, cy + 8f * d, 0xFFFFFFFF);
+        box(c, cx + 2.5f * d, cy - 8f * d, cx + 6f * d, cy + 8f * d, 0xFFFFFFFF);
 
         // barra XP
-        float xy = top + bh + 12f * d;
+        float xy = top + bh + 14f * d;
         float xh = 8f * d;
-        round(c, m, xy, W - m, xy + xh, xh / 2, 0x55000000);
-        float xf = Math.max(0f, Math.min(1f, xp / xpNeed));
-        if (xf > 0) {
-            round(c, m, xy, m + Math.max(xh, (W - 2 * m) * xf), xy + xh, xh / 2, CYAN);
-        }
+        bar(c, m, xy, W - m, xy + xh, xp / xpNeed, CYAN);
         text(c, "LV " + level, m, xy + xh + 18f * d, 14f * d, CYAN, Paint.Align.LEFT, true);
         text(c, score + " pt", W - m, xy + xh + 18f * d, 14f * d, 0xFFFFFFFF, Paint.Align.RIGHT, true);
 
-        if (state == PLAY && bannerT > 0) {
-            int a = (int) (140 + 115 * sin(uiT * 10f));
-            text(c, "ATTENTO: ARRIVA UN BOSS!", W / 2f, H * 0.28f, 20f * d,
-                    alpha(0xFFFFD60A, a), Paint.Align.CENTER, true);
-        }
-        if (state == PLAY && time < 6f) {
-            text(c, "Trascina il dito per muoverti", W / 2f, H * 0.82f, 15f * d,
-                    alpha(0xFFFFFFFF, (int) (255 * Math.min(1f, (6f - time)))), Paint.Align.CENTER, false);
-            text(c, "Spari in automatico", W / 2f, H * 0.82f + 22f * d, 13f * d,
-                    alpha(0xFFB8C0E0, (int) (255 * Math.min(1f, (6f - time)))), Paint.Align.CENTER, false);
-        }
-    }
+        if (state == PLAY) {
+            // potenziamenti posseduti
+            float cyc = xy + xh + 34f * d;
+            for (int i = 0; i < UP_NAME.length; i++) {
+                if (upLv[i] <= 0) continue;
+                box(c, m, cyc, m + 64f * d, cyc + 20f * d, 0x99000000);
+                box(c, m, cyc, m + 5f * d, cyc + 20f * d, UP_COL[i]);
+                text(c, UP_CODE[i] + " " + upLv[i], m + 11f * d, cyc + 14.5f * d, 11f * d,
+                        0xFFFFFFFF, Paint.Align.LEFT, true);
+                cyc += 24f * d;
+            }
 
-    private void dim(Canvas c, int col) {
-        p.setStyle(Paint.Style.FILL);
-        p.setColor(col);
-        c.drawRect(0, 0, W, H, p);
+            if (bannerT > 0) {
+                int a = (int) (140 + 115 * sin(uiT * 10f));
+                text(c, bannerTxt, W / 2f, H * 0.28f, 19f * d,
+                        alpha(bannerCol, a), Paint.Align.CENTER, true);
+            }
+            float edge = A - Math.max(Math.abs(px), Math.abs(py));
+            if (edge < 70f * d) {
+                text(c, "LIMITE DELLA MAPPA", W / 2f, H * 0.22f, 15f * d,
+                        alpha(PINK, (int) (150 + 100 * sin(uiT * 8f))), Paint.Align.CENTER, true);
+            }
+            if (time < 6f) {
+                int ta = (int) (255 * Math.min(1f, (6f - time)));
+                text(c, "Trascina il dito per muoverti", W / 2f, H * 0.82f, 14f * d,
+                        alpha(0xFFFFFFFF, ta), Paint.Align.CENTER, false);
+                text(c, "Spari ai nemici dentro il cerchio", W / 2f, H * 0.82f + 22f * d, 12f * d,
+                        alpha(0xFFB8C0E0, ta), Paint.Align.CENTER, false);
+            }
+        }
     }
 
     private void drawMenu(Canvas c) {
         dim(c, 0x55050814);
-        t.setLetterSpacing(0.12f);
-        text(c, "NEON", W / 2f + 2f * d, H * 0.27f + 3f * d, 68f * d, alpha(PINK, 90), Paint.Align.CENTER, true);
-        text(c, "NEON", W / 2f, H * 0.27f, 68f * d, CYAN, Paint.Align.CENTER, true);
-        t.setLetterSpacing(0.2f);
-        text(c, "SURVIVOR", W / 2f, H * 0.27f + 52f * d, 34f * d, 0xFFFFFFFF, Paint.Align.CENTER, true);
+        t.setLetterSpacing(0.08f);
+        text(c, "NEON", W / 2f + 2f * d, H * 0.22f + 3f * d, 62f * d, alpha(PINK, 120), Paint.Align.CENTER, true);
+        text(c, "NEON", W / 2f, H * 0.22f, 62f * d, CYAN, Paint.Align.CENTER, true);
+        t.setLetterSpacing(0.1f);
+        text(c, "SURVIVOR", W / 2f, H * 0.22f + 46f * d, 30f * d, 0xFFFFFFFF, Paint.Align.CENTER, true);
         t.setLetterSpacing(0f);
 
         if (best > 0) {
-            text(c, "Record: " + best, W / 2f, H * 0.27f + 92f * d, 16f * d, 0xFFFFD60A, Paint.Align.CENTER, true);
+            text(c, "Record: " + best, W / 2f, H * 0.22f + 84f * d, 15f * d, GOLD, Paint.Align.CENTER, true);
         }
-        int a = (int) (170 + 85 * sin(uiT * 3.5f));
-        round(c, W / 2f - 130f * d, H * 0.62f - 30f * d, W / 2f + 130f * d, H * 0.62f + 30f * d,
-                30f * d, alpha(CYAN, 40));
-        text(c, "TOCCA PER GIOCARE", W / 2f, H * 0.62f + 7f * d, 19f * d,
-                alpha(0xFFFFFFFF, a), Paint.Align.CENTER, true);
-        text(c, "Trascina per muoverti  -  si spara da solo", W / 2f, H * 0.62f + 80f * d,
-                13f * d, 0xFFB8C0E0, Paint.Align.CENTER, false);
-        text(c, "Raccogli gemme, sali di livello, sopravvivi!", W / 2f, H * 0.62f + 102f * d,
-                13f * d, 0xFFB8C0E0, Paint.Align.CENTER, false);
+        button(c, btn[0], "NUOVA PARTITA", CYAN, true);
+        button(c, btn[1], "CONTINUA", 0xFF3DFFB5, hasSave);
+        if (hasSave) {
+            text(c, "Salvataggio: " + clock(saveTime) + "  Lv " + saveLevel + "  " + saveScore + " pt",
+                    W / 2f, btn[1].bottom + 24f * d, 11.5f * d, 0xFFB8C0E0, Paint.Align.CENTER, false);
+        } else {
+            text(c, "Nessun salvataggio (salva dal menu pausa)",
+                    W / 2f, btn[1].bottom + 24f * d, 11f * d, 0xFF8890B0, Paint.Align.CENTER, false);
+        }
+        text(c, "Trascina per muoverti - si spara da solo", W / 2f, H - 52f * d,
+                11.5f * d, 0xFFB8C0E0, Paint.Align.CENTER, false);
+        text(c, "Resta dentro la mappa e sopravvivi!", W / 2f, H - 32f * d,
+                11.5f * d, 0xFFB8C0E0, Paint.Align.CENTER, false);
     }
 
     private void drawLevelUp(Canvas c) {
         dim(c, 0xCC070A18);
-        text(c, "LIVELLO " + level + "!", W / 2f, cardR[0].top - 52f * d, 30f * d,
-                0xFFFFD60A, Paint.Align.CENTER, true);
-        text(c, "Scegli un potenziamento", W / 2f, cardR[0].top - 24f * d, 14f * d,
+        text(c, "LIVELLO " + level + "!", W / 2f, cardR[0].top - 52f * d, 28f * d,
+                GOLD, Paint.Align.CENTER, true);
+        text(c, "Scegli un potenziamento", W / 2f, cardR[0].top - 24f * d, 13f * d,
                 0xFFB8C0E0, Paint.Align.CENTER, false);
         for (int i = 0; i < 3; i++) {
             int id = choice[i];
             RectF r = cardR[i];
             int col = UP_COL[id];
-            round(c, r.left, r.top, r.right, r.bottom, 18f * d, 0xFF161D3F);
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(2f * d);
-            p.setColor(alpha(col, 200));
-            rr.set(r.left, r.top, r.right, r.bottom);
-            c.drawRoundRect(rr, 18f * d, 18f * d, p);
-            p.setStyle(Paint.Style.FILL);
+            panel(c, r, col);
             float icx = r.left + 46f * d, icy = r.centerY();
-            glow(c, icx, icy, 20f * d, col);
-            fillC(c, icx, icy, 22f * d, col);
-            text(c, "+", icx, icy + 11f * d, 32f * d, 0xFF0B0F1E, Paint.Align.CENTER, true);
-            text(c, UP_NAME[id], r.left + 84f * d, r.top + 42f * d, 19f * d,
+            box(c, icx - 24f * d, icy - 24f * d, icx + 24f * d, icy + 24f * d, OUTLINE);
+            box(c, icx - 21f * d, icy - 21f * d, icx + 21f * d, icy + 21f * d, col);
+            text(c, UP_CODE[id], icx, icy + 6f * d, 15f * d, 0xFF0B0F1E, Paint.Align.CENTER, true);
+            text(c, UP_NAME[id], r.left + 84f * d, r.top + 40f * d, 17f * d,
                     0xFFFFFFFF, Paint.Align.LEFT, true);
-            text(c, UP_DESC[id], r.left + 84f * d, r.top + 68f * d, 12.5f * d,
+            text(c, UP_DESC[id], r.left + 84f * d, r.top + 66f * d, 11f * d,
                     0xFFB8C0E0, Paint.Align.LEFT, false);
-            text(c, "Nv " + (upLv[id] + 1), r.right - 16f * d, r.top + 30f * d, 12f * d,
+            text(c, "Nv " + upLv[id] + " > " + (upLv[id] + 1), r.right - 14f * d, r.top + 26f * d, 11f * d,
                     col, Paint.Align.RIGHT, true);
         }
+        text(c, "Nemici livello " + enemyLevel() + "  -  prossimo tra " + (int) (30f - time % 30f) + "s",
+                W / 2f, cardR[2].bottom + 34f * d, 12f * d, PINK, Paint.Align.CENTER, false);
     }
 
     private void drawPaused(Canvas c) {
-        dim(c, 0xAA070A18);
-        text(c, "PAUSA", W / 2f, H * 0.45f, 44f * d, 0xFFFFFFFF, Paint.Align.CENTER, true);
-        text(c, "Tocca per riprendere", W / 2f, H * 0.45f + 40f * d, 16f * d,
-                alpha(0xFFB8C0E0, (int) (170 + 85 * sin(uiT * 3.5f))), Paint.Align.CENTER, false);
+        dim(c, 0xE0070A18);
+        float m = 22f * d;
+        float colW = (W - 2 * m) / 2f;
+        float y = hudTop + 40f * d;
+        text(c, "PAUSA", W / 2f, y, 32f * d, 0xFFFFFFFF, Paint.Align.CENTER, true);
+        y += 32f * d;
+
+        // potenziamenti
+        text(c, "POTENZIAMENTI", m, y, 12f * d, GOLD, Paint.Align.LEFT, true);
+        int n = 0;
+        for (int i = 0; i < UP_NAME.length; i++) {
+            if (upLv[i] <= 0) continue;
+            float cx = m + (n % 2) * colW;
+            float cy = y + (n / 2) * 21f * d + 22f * d;
+            box(c, cx, cy - 9f * d, cx + 8f * d, cy - 1f * d, UP_COL[i]);
+            text(c, UP_NAME[i] + " Nv" + upLv[i], cx + 14f * d, cy, 11.5f * d,
+                    0xFFFFFFFF, Paint.Align.LEFT, false);
+            n++;
+        }
+        if (n == 0) {
+            text(c, "Nessuno ancora", m, y + 22f * d, 11.5f * d, 0xFF8890B0, Paint.Align.LEFT, false);
+            n = 1;
+        }
+        y += ((n + 1) / 2) * 21f * d + 34f * d;
+
+        // statistiche
+        text(c, "STATISTICHE", m, y, 12f * d, CYAN, Paint.Align.LEFT, true);
+        String[] st = {
+                "Danni " + (int) dmg,
+                "Cadenza " + fmt(fireRate, 1) + "/s",
+                "Gittata " + (int) (range / d),
+                "Velocità x" + fmt(speedMul, 2),
+                "Vita " + (int) hp + "/" + (int) maxHp,
+                "Rigen. " + fmt(regen, 1) + "/s",
+                "Magnete " + (int) (magnetR / d),
+                "Proiettili " + proj,
+                "Perfora " + pierce,
+                "Lame " + orbit};
+        for (int k = 0; k < st.length; k++) {
+            text(c, st[k], m + (k % 2) * colW, y + (k / 2) * 18f * d + 20f * d, 11.5f * d,
+                    0xFFFFFFFF, Paint.Align.LEFT, false);
+        }
+        y += 5 * 18f * d + 34f * d;
+
+        // nemici
+        float hm = hpMul();
+        text(c, "NEMICI - LIVELLO " + enemyLevel() + " (prossimo tra " + (int) (30f - time % 30f) + "s)",
+                m, y, 12f * d, PINK, Paint.Align.LEFT, true);
+        float ly = y + 20f * d;
+        text(c, "Base      PV " + (int) (20f * hm) + "  Danno 10", m, ly, 11.5f * d,
+                0xFFFFFFFF, Paint.Align.LEFT, false);
+        ly += 17f * d;
+        if (time > 18f) {
+            text(c, "Veloce    PV " + (int) (11f * hm) + "  Danno 8", m, ly, 11.5f * d,
+                    0xFFFFFFFF, Paint.Align.LEFT, false);
+            ly += 17f * d;
+        }
+        if (time > 45f) {
+            text(c, "Corazzato PV " + (int) (90f * hm) + "  Danno 16", m, ly, 11.5f * d,
+                    0xFFFFFFFF, Paint.Align.LEFT, false);
+            ly += 17f * d;
+        }
+        text(c, "Boss tra " + Math.max(0, (int) (nextBoss - time)) + "s  PV "
+                        + (int) (700f * (1f + (enemyLevel() - 1) * 0.3f)),
+                m, ly, 11.5f * d, GOLD, Paint.Align.LEFT, false);
+
+        if (saveMsgT > 0) {
+            text(c, "Partita salvata!", W / 2f, btn[0].top - 12f * d, 15f * d,
+                    0xFF3DFFB5, Paint.Align.CENTER, true);
+        }
+        button(c, btn[0], "RIPRENDI", CYAN, true);
+        button(c, btn[1], "SALVA PARTITA", 0xFF3DFFB5, true);
+        button(c, btn[2], "ESCI AL MENU", PINK, true);
     }
 
     private void drawGameOver(Canvas c) {
         dim(c, 0xCC12030C);
-        float cy = H * 0.30f;
-        text(c, "GAME OVER", W / 2f, cy, 44f * d, PINK, Paint.Align.CENTER, true);
-        int s = (int) time;
-        float y = cy + 56f * d;
-        text(c, "Sopravvissuto " + String.format(Locale.US, "%02d:%02d", s / 60, s % 60),
-                W / 2f, y, 18f * d, 0xFFFFFFFF, Paint.Align.CENTER, false);
-        text(c, "Nemici sconfitti: " + kills, W / 2f, y + 30f * d, 18f * d,
+        float cy = H * 0.24f;
+        text(c, "GAME OVER", W / 2f, cy, 40f * d, PINK, Paint.Align.CENTER, true);
+        float y = cy + 50f * d;
+        text(c, "Sopravvissuto " + clock(time), W / 2f, y, 16f * d, 0xFFFFFFFF, Paint.Align.CENTER, false);
+        text(c, "Nemici sconfitti: " + kills, W / 2f, y + 28f * d, 16f * d,
                 0xFFFFFFFF, Paint.Align.CENTER, false);
-        text(c, "Livello raggiunto: " + level, W / 2f, y + 60f * d, 18f * d,
+        text(c, "Livello " + level + "  -  Nemici Lv " + enemyLevel(), W / 2f, y + 56f * d, 16f * d,
                 0xFFFFFFFF, Paint.Align.CENTER, false);
-        text(c, score + " punti", W / 2f, y + 112f * d, 34f * d, CYAN, Paint.Align.CENTER, true);
+        text(c, score + " punti", W / 2f, y + 106f * d, 30f * d, CYAN, Paint.Align.CENTER, true);
         if (newBest) {
-            text(c, "NUOVO RECORD!", W / 2f, y + 146f * d, 18f * d,
-                    alpha(0xFFFFD60A, (int) (170 + 85 * sin(uiT * 6f))), Paint.Align.CENTER, true);
+            text(c, "NUOVO RECORD!", W / 2f, y + 138f * d, 17f * d,
+                    alpha(GOLD, (int) (170 + 85 * sin(uiT * 6f))), Paint.Align.CENTER, true);
         } else {
-            text(c, "Record: " + best, W / 2f, y + 146f * d, 16f * d,
-                    0xFFFFD60A, Paint.Align.CENTER, true);
+            text(c, "Record: " + best, W / 2f, y + 138f * d, 15f * d, GOLD, Paint.Align.CENTER, true);
         }
         if (overT > 0.9f) {
-            round(c, W / 2f - 130f * d, H * 0.74f - 30f * d, W / 2f + 130f * d, H * 0.74f + 30f * d,
-                    30f * d, alpha(CYAN, 40));
-            text(c, "TOCCA PER RIPROVARE", W / 2f, H * 0.74f + 7f * d, 18f * d,
-                    alpha(0xFFFFFFFF, (int) (170 + 85 * sin(uiT * 3.5f))), Paint.Align.CENTER, true);
+            button(c, btn[0], "RIPROVA", CYAN, true);
+            button(c, btn[1], "MENU", PINK, true);
         }
     }
 }
