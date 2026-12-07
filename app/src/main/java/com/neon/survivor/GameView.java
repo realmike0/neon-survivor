@@ -24,7 +24,7 @@ import java.util.Collections;
 import java.util.Locale;
 import java.util.Random;
 
-public class GameView extends View implements Choreographer.FrameCallback {
+public class GameView extends View implements Choreographer.FrameCallback, GameScreen {
 
     // ---------- costanti ----------
     private static final int MENU = 0, PLAY = 1, LEVELUP = 2, PAUSED = 3, OVER = 4;
@@ -156,6 +156,7 @@ public class GameView extends View implements Choreographer.FrameCallback {
     }
 
     // ---------- ciclo di vita ----------
+    @Override
     public void onResumeGame() {
         running = true;
         lastNanos = 0;
@@ -163,6 +164,7 @@ public class GameView extends View implements Choreographer.FrameCallback {
         Choreographer.getInstance().postFrameCallback(this);
     }
 
+    @Override
     public void onPauseGame() {
         running = false;
         Choreographer.getInstance().removeFrameCallback(this);
@@ -170,6 +172,7 @@ public class GameView extends View implements Choreographer.FrameCallback {
         stopJoy();
     }
 
+    @Override
     public boolean handleBack() {
         if (state == PLAY) {
             setState(PAUSED);
@@ -867,6 +870,7 @@ public class GameView extends View implements Choreographer.FrameCallback {
         burst(px, py, CYAN, 50, 320f * d, 4f * d);
         shake = 16f * d;
         haptic();
+        Store.addCoins(score / 20);
         newBest = score > best;
         if (newBest) {
             best = score;
